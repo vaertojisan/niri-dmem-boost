@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+# niri-dmem-boost: keep dmem.low raised on the cgroup of the focused niri window.
+#
+# Version-proof by design: it consumes niri's raw JSON event stream (the same
+# data `niri msg --json event-stream` prints) and ignores every event it does
+# not know. Upstream adding new event variants cannot break it.
+#
+# Writes only inside app.slice, only as your own user, and resets to 0 on exit.
+
+import argparse
+import glob
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+CGROUP_ROOT = "/sys/fs/cgroup"
+CAPACITY_FILE = os.path.join(CGROUP_ROOT, "dmem.capacity")
+XWAYLAND_COMM = "xwayland-satellite"
+APP_SLICE = "/app.slice/"
+
+DEBUG = False
+DRY_RUN = False
+
+
+def log(msg):
+    print(time.strftime("[%H:%M:%S] ") + msg, file=sys.stderr, flush=True)
+
+
+def vlog(msg):
+    if DEBUG:
+        log(msg)
+
+
+def parse_limits(text):
+    out = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            out[parts[0]] = parts[1]
+    return out
+
+
+def format_limits(limits):
+    return "".join("%s %s\n" % (region, value) for region, value in limits.items())
+
+
+def read_limits(path):
+    try:
+        with open(path, "r") as fh:
+            return parse_limits(fh.read())
+    except OSError as err:
+        log("warning: cannot read %s: %s" % (path, err))
+        return None
+
+
+def write_limits(path, limits):
+    """Write a nested-keyed dmem file. Returns True when the file changed."""
+    payload = format_limits(limits)
+    try:
+        with open(path, "r") as fh:
+            if fh.read().strip() == payload.strip():
+                return False
+    except OSError:
+        pass
+    if DRY_RUN:
+        log("dry-run: would write %r to %s" % (payload.strip(), path))
+        return True
+    try:
+        with open(path, "w") as fh:
+            fh.write(payload)
+        return True
+    except OSError as err:
+        log("warning: cannot write %s: %s" % (path, err))
+        return False
+
+
+def proc_comm(pid):
+    """Process name, from cmdline's argv[0] (comm is truncated to 15 chars)."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            argv0 = fh.read().split(b"\0")[0].decode("utf-8", "replace")
+        if argv0:
+            return os.path.basename(argv0)
+    except OSError:
+        pass
+    try:
+        with open("/proc/%d/comm" % pid, "r") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def pid_cgroup(pid):
+    """Return the cgroup2 path of a pid (from /proc/<pid>/cgroup)."""
+    try:
+        with open("/proc/%d/cgroup" % pid, "r") as fh:
+            for line in fh:
+                if line.startswith("0::"):
+                    rel = line[3:].strip().lstrip("/")
+                    return os.path.join(CGROUP_ROOT, rel)
+    except OSError:
+        return None
+    return None
+
+
+def x11_focused_pid():
+    """PID of the X11 client owning Xwayland's current input focus, if any.
+
+    Returns None whenever X focus is unusable (native Wayland window focused,
+    Xwayland not running, ...). Under xwayland-satellite, a focused native
+    Wayland window makes X focus 'window 1', which we treat as "no answer".
+    """
+    try:
+        res = subprocess.run(
+            ["xdotool", "getwindowfocus", "getwindowpid"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    try:
+        pid = int(res.stdout.split()[0])
+    except (ValueError, IndexError):
+        return None
+    return pid if pid > 1 else None
+
+
+def find_socket(explicit):
+    if explicit:
+        return explicit
+    env = os.environ.get("NIRI_SOCKET")
+    if env and os.path.exists(env):
+        return env
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    socks = sorted(glob.glob(os.path.join(runtime, "niri.*.sock")), key=os.path.getmtime)
+    return socks[-1] if socks else None
+
+
+class Booster:
+    def __init__(self, allow_any):
+        self.allow_any = allow_any
+        capacity = read_limits(CAPACITY_FILE)
+        if not capacity:
+            raise SystemExit("cannot read %s" % CAPACITY_FILE)
+        self.boosted = dict(capacity)
+        self.zero = {region: "0" for region in capacity}
+        self.cur_path = None
+        self.cur_pid = None
+        self.cur_window = None
+        vlog("boosted limits: %s" % self.boosted)
+
+    def resolve(self, pid):
+        """Turn a niri window pid into (cgroup, real_pid) to boost."""
+        if not pid or pid <= 1:
+            return None, pid
+        comm = proc_comm(pid)
+        if comm == XWAYLAND_COMM:
+            # niri reports the Wayland client's pid; that is xwayland-satellite
+            # for every X11 window. Ask X who actually has focus.
+            real = x11_focused_pid()
+            if not real or real == pid:
+                vlog("x11 focus unresolved (satellite pid %d); skipping" % pid)
+                return None, pid
+            vlog("x11 pid %d -> client pid %d" % (pid, real))
+            pid = real
+        path = pid_cgroup(pid)
+        if not path:
+            return None, pid
+        if not self.allow_any and APP_SLICE not in path + "/":
+            log("skipping %s (not in app.slice; use --allow-any to override)" % path)
+            return None, pid
+        if not os.path.exists(os.path.join(path, "dmem.low")):
+            log("skipping %s (no dmem.low; is the dmem controller enabled?)" % path)
+            return None, pid
+        return path, pid
+
+    def unboost_current(self):
+        if not self.cur_path:
+            return
+        if write_limits(os.path.join(self.cur_path, "dmem.low"), self.zero):
+            vlog("unboosted %s" % self.cur_path)
+        self.cur_path = None
+
+    def focus(self, pid, window_id=None):
+        path, real_pid = self.resolve(pid)
+        if path == self.cur_path:
+            self.cur_window = window_id
+            self.cur_pid = real_pid
+            return
+        self.unboost_current()
+        if path:
+            if write_limits(os.path.join(path, "dmem.low"), self.boosted):
+                log("boosted %s (pid %s)" % (path, real_pid))
+        else:
+            vlog("no boost target (pid %s)" % pid)
+        self.cur_path = path
+        self.cur_pid = real_pid
+        self.cur_window = window_id
+
+    def cleanup(self):
+        if self.cur_path:
+            write_limits(os.path.join(self.cur_path, "dmem.low"), self.zero)
+            log("reset %s on exit" % self.cur_path)
+            self.cur_path = None
+
+
+def stream_events(socket_path):
+    cmd = ["niri", "msg"]
+    env = dict(os.environ)
+    if socket_path:
+        env["NIRI_SOCKET"] = socket_path
+    return subprocess.Popen(
+        cmd + ["--json", "event-stream"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+
+
+def main():
+    global DEBUG, DRY_RUN
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-n", "--niri-socket", help="niri IPC socket (default: $NIRI_SOCKET)")
+    parser.add_argument("-d", "--debug", action="store_true", help="verbose logging")
+    parser.add_argument("--dry-run", action="store_true", help="log actions, write nothing")
+    parser.add_argument("--allow-any", action="store_true",
+                        help="also boost cgroups outside app.slice")
+    args = parser.parse_args()
+    DEBUG = args.debug
+    DRY_RUN = args.dry_run
+
+    socket_path = find_socket(args.niri_socket)
+    if not socket_path:
+        raise SystemExit("no niri socket found (set NIRI_SOCKET or --niri-socket)")
+    vlog("niri socket: %s" % socket_path)
+
+    booster = Booster(args.allow_any)
+    windows = {}
+
+    def on_signal(signum, _frame):
+        booster.cleanup()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+
+    proc = stream_events(socket_path)
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict) or len(obj) != 1:
+                continue
+            event, payload = next(iter(obj.items()))
+
+            if event == "WindowsChanged":
+                windows = {
+                    w["id"]: w.get("pid")
+                    for w in payload.get("windows", [])
+                    if "id" in w
+                }
+                focused = next(
+                    (w for w in payload.get("windows", []) if w.get("is_focused")),
+                    None,
+                )
+                if focused:
+                    booster.focus(focused.get("pid"), focused.get("id"))
+                else:
+                    booster.focus(None)
+            elif event == "WindowOpenedOrChanged":
+                window = payload.get("window") or {}
+                if "id" in window:
+                    windows[window["id"]] = window.get("pid")
+                if window.get("is_focused"):
+                    booster.focus(window.get("pid"), window.get("id"))
+            elif event == "WindowClosed":
+                window_id = payload.get("id")
+                windows.pop(window_id, None)
+                if booster.cur_window is not None and window_id == booster.cur_window:
+                    booster.focus(None)
+            elif event == "WindowFocusChanged":
+                window_id = payload.get("id")
+                if not window_id:
+                    booster.focus(None)
+                else:
+                    booster.focus(windows.get(window_id), window_id)
+            else:
+                vlog("ignoring event %s" % event)
+    finally:
+        booster.cleanup()
+        if proc.poll() is None:
+            proc.terminate()
+
+    err = proc.stderr.read().strip() if proc.stderr else ""
+    log("event stream ended%s" % (": " + err if err else ""))
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit as exc:
+        sys.exit(exc.code or 0)

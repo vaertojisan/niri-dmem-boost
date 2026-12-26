@@ -1,0 +1,13 @@
+[Unit]
+Description=Raise dmem.low on the focused niri window's cgroup
+After=niri.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/niri-dmem-boost
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

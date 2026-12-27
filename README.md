@@ -10,6 +10,14 @@ It listens to niri's JSON event stream (`niri msg --json event-stream`), sets
 window's cgroup, and resets it to 0 when focus moves away or the service exits.
 Only cgroups under `app.slice` are touched.
 
+It also raises `dmem.low` on `session.slice` (where `niri.service` runs) to the
+same capacity at startup, and puts it back to 0 on exit if the value is still
+its own. `dmemcg-booster` protects `app.slice` to the whole of VRAM but leaves
+`session.slice` at 0, so under VRAM pressure the compositor's buffers would be
+the preferred eviction target (NVIDIA's driver leaks the evicted texture path
+into host RAM). Protecting `session.slice` puts the compositor on a par with
+`app.slice`, like `gnome-vram-booster`'s `VRAM_PROTECT_SESSION`.
+
 ## Requirements
 
 - systemd (user services)
@@ -56,6 +64,7 @@ Normally run by the service with no arguments. For manual debugging:
 niri-dmem-boost -d          # verbose logging
 niri-dmem-boost --dry-run   # log what it would write, change nothing
 niri-dmem-boost --allow-any # also boost cgroups outside app.slice
+niri-dmem-boost --no-protect-session  # don't raise dmem.low on session.slice
 niri-dmem-boost -n SOCKET   # explicit niri IPC socket (default: $NIRI_SOCKET)
 ```
 

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-# niri-dmem-boost: keep dmem.low raised on the cgroup of the focused niri window.
+# niri-dmem-boost: keep dmem.low raised on the cgroup of the focused niri window,
+# and protect session.slice (where the compositor runs) from eviction.
 #
 # Version-proof by design: it consumes niri's raw JSON event stream (the same
 # data `niri msg --json event-stream` prints) and ignores every event it does
 # not know. Upstream adding new event variants cannot break it.
 #
-# Writes only inside app.slice, only as your own user, and resets to 0 on exit.
+# Writes only inside app.slice and the user's session.slice, only as your own
+# user, and resets to 0 on exit.
 
 import argparse
 import glob
@@ -129,6 +131,25 @@ def x11_focused_pid():
     return pid if pid > 1 else None
 
 
+def find_session_slice():
+    """Path of the user@UID.service session.slice that holds the compositor.
+
+    Walks up from our own cgroup (app.slice/<unit>) to the user manager dir
+    that owns both app.slice and session.slice. Returns None when there is no
+    session.slice with a dmem.low (e.g. compositor not started via systemd).
+    """
+    path = pid_cgroup(os.getpid())
+    while path and path != CGROUP_ROOT:
+        cand = os.path.join(path, "session.slice")
+        if os.path.isdir(cand) and os.path.exists(os.path.join(cand, "dmem.low")):
+            return cand
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return None
+
+
 def find_socket(explicit):
     if explicit:
         return explicit
@@ -141,7 +162,7 @@ def find_socket(explicit):
 
 
 class Booster:
-    def __init__(self, allow_any):
+    def __init__(self, allow_any, protect_session=True):
         self.allow_any = allow_any
         capacity = read_limits(CAPACITY_FILE)
         if not capacity:
@@ -151,7 +172,47 @@ class Booster:
         self.cur_path = None
         self.cur_pid = None
         self.cur_window = None
+        self.session_path = find_session_slice() if protect_session else None
+        self.session_owned = False
         vlog("boosted limits: %s" % self.boosted)
+        if protect_session:
+            self.protect_session()
+
+    def protect_session(self):
+        """Raise dmem.low on session.slice (compositor's slice) to full VRAM.
+
+        dmemcg-booster protects app.slice to the whole of VRAM and leaves
+        session.slice at 0, so under VRAM pressure the compositor's buffers are
+        the first eviction target. Raising session.slice puts it on a par with
+        app.slice, the same thing gnome-vram-booster's VRAM_PROTECT_SESSION
+        does. Only touches the file when it is all zeros, and only undoes its
+        own write on exit.
+        """
+        if not self.session_path:
+            log("no session.slice with dmem.low found; compositor slice not protected")
+            return
+        path = os.path.join(self.session_path, "dmem.low")
+        current = read_limits(path)
+        if current is None:
+            return
+        if all(value == "0" for value in current.values()):
+            if write_limits(path, self.boosted):
+                self.session_owned = True
+                log("protected %s" % path)
+        elif current == self.boosted:
+            log("%s already protected; leaving it alone" % path)
+        else:
+            log("%s has a foreign dmem.low; leaving it alone" % path)
+
+    def unprotect_session(self):
+        if not (self.session_path and self.session_owned):
+            return
+        path = os.path.join(self.session_path, "dmem.low")
+        current = read_limits(path)
+        if DRY_RUN or current == self.boosted:
+            if write_limits(path, self.zero):
+                log("unprotected %s on exit" % path)
+        self.session_owned = False
 
     def resolve(self, pid):
         """Turn a niri window pid into (cgroup, real_pid) to boost."""
@@ -206,6 +267,7 @@ class Booster:
             write_limits(os.path.join(self.cur_path, "dmem.low"), self.zero)
             log("reset %s on exit" % self.cur_path)
             self.cur_path = None
+        self.unprotect_session()
 
 
 def stream_events(socket_path):
@@ -228,6 +290,8 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="log actions, write nothing")
     parser.add_argument("--allow-any", action="store_true",
                         help="also boost cgroups outside app.slice")
+    parser.add_argument("--no-protect-session", action="store_true",
+                        help="do not raise dmem.low on session.slice")
     args = parser.parse_args()
     DEBUG = args.debug
     DRY_RUN = args.dry_run
@@ -237,7 +301,7 @@ def main():
         raise SystemExit("no niri socket found (set NIRI_SOCKET or --niri-socket)")
     vlog("niri socket: %s" % socket_path)
 
-    booster = Booster(args.allow_any)
+    booster = Booster(args.allow_any, protect_session=not args.no_protect_session)
     windows = {}
 
     def on_signal(signum, _frame):

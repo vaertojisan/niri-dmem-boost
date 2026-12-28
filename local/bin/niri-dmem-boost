@@ -10,6 +10,7 @@
 # user, and resets to 0 on exit.
 
 import argparse
+import ctypes
 import glob
 import json
 import os
@@ -108,6 +109,65 @@ def pid_cgroup(pid):
     return None
 
 
+class _XResClientIdSpec(ctypes.Structure):
+    _fields_ = [("client", ctypes.c_ulong), ("mask", ctypes.c_uint)]
+
+
+class _XResClientIdValue(ctypes.Structure):
+    _fields_ = [("spec", _XResClientIdSpec), ("length", ctypes.c_long), ("value", ctypes.c_void_p)]
+
+
+_XRES_LIBS = None
+
+
+def xres_pid(win):
+    """PID owning an X window, via the XRes extension.
+
+    Unlike xdotool getwindowpid (which only reads the _NET_WM_PID property),
+    XRes asks the X server for the client's pid, so it also works for clients
+    that never set _NET_WM_PID (xeyes, old Xt apps, ...).
+    """
+    global _XRES_LIBS
+    try:
+        if _XRES_LIBS is None:
+            x11 = ctypes.CDLL("libX11.so.6")
+            xres = ctypes.CDLL("libXRes.so.1")
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            xres.XResQueryClientIds.restype = ctypes.c_int
+            xres.XResQueryClientIds.argtypes = [
+                ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(_XResClientIdSpec),
+                ctypes.POINTER(ctypes.c_long), ctypes.POINTER(ctypes.POINTER(_XResClientIdValue)),
+            ]
+            xres.XResGetClientPid.restype = ctypes.c_int
+            xres.XResGetClientPid.argtypes = [ctypes.POINTER(_XResClientIdValue)]
+            xres.XResClientIdsDestroy.argtypes = [ctypes.c_long, ctypes.POINTER(_XResClientIdValue)]
+            _XRES_LIBS = (x11, xres)
+        x11, xres = _XRES_LIBS
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return None
+        try:
+            spec = _XResClientIdSpec(win, 2)  # XRES_CLIENT_ID_PID_MASK
+            count = ctypes.c_long(0)
+            values = ctypes.POINTER(_XResClientIdValue)()
+            if xres.XResQueryClientIds(dpy, 1, ctypes.byref(spec), ctypes.byref(count), ctypes.byref(values)) != 0 or not values:
+                return None
+            try:
+                for i in range(count.value):
+                    pid = xres.XResGetClientPid(ctypes.byref(values[i]))
+                    if pid > 1:
+                        return pid
+            finally:
+                xres.XResClientIdsDestroy(count, values)
+            return None
+        finally:
+            x11.XCloseDisplay(dpy)
+    except OSError:
+        return None
+
+
 def x11_focused_pid():
     """PID of the X11 client owning Xwayland's current input focus, if any.
 
@@ -117,7 +177,7 @@ def x11_focused_pid():
     """
     try:
         res = subprocess.run(
-            ["xdotool", "getwindowfocus", "getwindowpid"],
+            ["xdotool", "getwindowfocus"],
             capture_output=True, text=True, timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
@@ -125,10 +185,23 @@ def x11_focused_pid():
     if res.returncode != 0:
         return None
     try:
-        pid = int(res.stdout.split()[0])
+        win = int(res.stdout.split()[0])
     except (ValueError, IndexError):
         return None
-    return pid if pid > 1 else None
+    if win <= 1:
+        return None
+    try:
+        res = subprocess.run(
+            ["xdotool", "getwindowpid", str(win)],
+            capture_output=True, text=True, timeout=2,
+        )
+        if res.returncode == 0:
+            pid = int(res.stdout.split()[0])
+            if pid > 1:
+                return pid
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        pass
+    return xres_pid(win)
 
 
 def find_session_slice():
@@ -210,7 +283,7 @@ class Booster:
         path = os.path.join(self.session_path, "dmem.low")
         current = read_limits(path)
         if DRY_RUN or current == self.boosted:
-            if write_limits(path, self.zero):
+            if write_limits(path, self.zero) and not DRY_RUN:
                 log("unprotected %s on exit" % path)
         self.session_owned = False
 
@@ -264,8 +337,8 @@ class Booster:
 
     def cleanup(self):
         if self.cur_path:
-            write_limits(os.path.join(self.cur_path, "dmem.low"), self.zero)
-            log("reset %s on exit" % self.cur_path)
+            if write_limits(os.path.join(self.cur_path, "dmem.low"), self.zero) and not DRY_RUN:
+                log("reset %s on exit" % self.cur_path)
             self.cur_path = None
         self.unprotect_session()
 

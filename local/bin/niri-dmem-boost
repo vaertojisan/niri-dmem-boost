@@ -245,8 +245,10 @@ class Booster:
         self.cur_path = None
         self.cur_pid = None
         self.cur_window = None
-        self.session_path = find_session_slice() if protect_session else None
+        self.protect_session_wanted = protect_session
+        self.session_path = None
         self.session_owned = False
+        self.session_done = False
         vlog("boosted limits: %s" % self.boosted)
         if protect_session:
             self.protect_session()
@@ -261,6 +263,13 @@ class Booster:
         does. Only touches the file when it is all zeros, and only undoes its
         own write on exit.
         """
+        if self.session_done or not self.protect_session_wanted:
+            return
+        if not self.session_path:
+            # dmemcg-booster enables the controller on user@UID.service a few
+            # seconds after login, so session.slice has no dmem.low yet when
+            # the service starts. Retry on later window events.
+            self.session_path = find_session_slice()
         if not self.session_path:
             log("no session.slice with dmem.low found; compositor slice not protected")
             return
@@ -268,6 +277,7 @@ class Booster:
         current = read_limits(path)
         if current is None:
             return
+        self.session_done = True
         if all(value == "0" for value in current.values()):
             if write_limits(path, self.boosted):
                 self.session_owned = True
@@ -320,6 +330,7 @@ class Booster:
         self.cur_path = None
 
     def focus(self, pid, window_id=None):
+        self.protect_session()
         path, real_pid = self.resolve(pid)
         if path == self.cur_path:
             self.cur_window = window_id
